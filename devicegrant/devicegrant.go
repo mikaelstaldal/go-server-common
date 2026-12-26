@@ -90,11 +90,18 @@ type Server struct {
 	// empty slice. False preserves the requirement to select at least one scope.
 	AllowEmptyScope bool
 	// Mint must write through tx only. Its changes and consuming the grant commit together.
-	Mint            func(context.Context, *sql.Tx, string, []string, time.Time) (Token, error)
-	TTL             time.Duration
-	Interval        time.Duration
+	Mint     func(context.Context, *sql.Tx, string, []string, time.Time) (Token, error)
+	TTL      time.Duration
+	Interval time.Duration
+	// MaxPending and MaxPerRequester cap pending grants only (defaults 10 and 3).
 	MaxPending      int
 	MaxPerRequester int
+	// MaxRetained bounds all unexpired grants, including decisions (default 100).
+	// Admission never evicts an existing grant.
+	MaxRetained int
+	// RateLimits enables persistent issuance limits. Install AdmissionDDL first.
+	// Nil preserves schema-v1 compatibility; applications should enable it.
+	RateLimits *AuthorizationRateLimits
 	// Now is optional; primarily useful for deterministic testing.
 	Now func() time.Time
 }
@@ -218,32 +225,15 @@ func (s *Server) Authorize(w http.ResponseWriter, r *http.Request) {
 		failure(w, 500, "server_error")
 		return
 	}
-	var count int
-	if err = tx.QueryRowContext(r.Context(), `SELECT count(*) FROM device_authorizations`).Scan(&count); err != nil {
-		failure(w, 500, "server_error")
-		return
-	}
-	maxPending := s.MaxPending
-	if maxPending <= 0 {
-		maxPending = 10
-	}
-	if count >= maxPending {
-		failure(w, 429, "temporarily_unavailable")
-		return
-	}
 	ip, _, e := net.SplitHostPort(r.RemoteAddr)
 	if e != nil {
 		ip = r.RemoteAddr
 	}
-	perRequester := s.MaxPerRequester
-	if perRequester <= 0 {
-		perRequester = 3
-	}
-	if err = tx.QueryRowContext(r.Context(), `SELECT count(*) FROM device_authorizations WHERE substr(requester,1,instr(requester,' | ')-1)=?`, ip).Scan(&count); err != nil {
+	ip = canonicalIP(ip)
+	if allowed, err := s.admit(r.Context(), tx, ip, now); err != nil {
 		failure(w, 500, "server_error")
 		return
-	}
-	if count >= perRequester {
+	} else if !allowed {
 		failure(w, 429, "temporarily_unavailable")
 		return
 	}
